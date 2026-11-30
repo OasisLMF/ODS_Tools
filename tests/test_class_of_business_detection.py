@@ -4,9 +4,14 @@ Detection fails when every class of business has a required field missing or an 
 required_fields error, so check() follows the required_fields on_error action instead of always raising.
 """
 import logging
+import sys
 
 import pandas as pd
 import pytest
+
+# WORKAROUND - this line to to force an import from the installed ods_tools package
+# from `python3.xx/site-packages/ods_tools` instead of the local module
+sys.path.append(sys.path.pop(0))
 
 from ods_tools.oed import OedExposure
 from ods_tools.oed.common import ClassOfBusiness, OdsException
