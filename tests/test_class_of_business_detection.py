@@ -1,7 +1,8 @@
 """OedExposure.check when no class of business fits the exposure (#174).
 
 Detection fails when every class of business has a required field missing or an n/a field present. That is a
-required_fields error, so check() follows the required_fields on_error action instead of always raising.
+required_fields error, so check() follows the required_fields on_error action instead of always raising. When it
+doesn't raise, property is kept as the class of business so later calls work.
 """
 import logging
 import sys
@@ -14,7 +15,7 @@ import pytest
 sys.path.append(sys.path.pop(0))
 
 from ods_tools.oed import OedExposure
-from ods_tools.oed.common import ClassOfBusiness, OdsException
+from ods_tools.oed.common import CLASS_OF_BUSINESSES, ClassOfBusiness, OdsException
 from ods_tools.oed.exposure import ClassOfBusinessNotDetected
 
 LOCATION = {'PortNumber': ['1'], 'AccNumber': ['1'], 'LocNumber': ['1'], 'CountryCode': ['GB'],
@@ -52,7 +53,16 @@ def test_log_warns_and_validates_as_property(caplog):
         assert exp.check() == []
     assert 'Could not detect the class of business' in caplog.text
     assert 'missing required column LocCurrency' in caplog.text
-    assert exp.class_of_business is None  # the fallback is not kept as the detected class of business
+    assert exp.class_of_business == ClassOfBusiness.prop
+
+
+@pytest.mark.parametrize('on_error', ['log', 'return', 'ignore'])
+def test_property_fallback_is_kept_for_later_calls(on_error):
+    # OasisLMF calls get_subject_at_risk_source() straight after loading the exposure with check_oed=True
+    exp = undetectable(validation_config=config(on_error), check_oed=True)
+    assert exp.class_of_business == ClassOfBusiness.prop
+    assert exp.class_of_business_info == CLASS_OF_BUSINESSES[ClassOfBusiness.prop]
+    assert exp.get_subject_at_risk_source() is exp.location
 
 
 def test_return_gives_the_missing_field():

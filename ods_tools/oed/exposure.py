@@ -565,25 +565,21 @@ class OedExposure:
         if validation_config is None:
             validation_config = self.validation_config
 
-        if self.class_of_business is not None:
-            return Validator(self)(validation_config)
-
-        try:
-            self.class_of_business = self.get_class_of_business()
-        except ClassOfBusinessNotDetected as e:
-            # No class of business fits because of missing or n/a fields: that is a required_fields error, so
-            # follow that check's on_error instead of always raising (#174)
-            on_error = self._check_action(validation_config, 'required_fields')
-            if on_error == 'raise':
-                raise
-            if on_error != 'ignore':
-                logger.warning(f"Could not detect the class of business, validating as {ClassOfBusiness.prop}:\n{e}")
-            # validate as property, the default when undetermined, but don't keep it as the detected class of business
-            self.class_of_business = ClassOfBusiness.prop
+        if self.class_of_business is None:
             try:
-                return Validator(self)(validation_config)
-            finally:
-                self.class_of_business = None
+                self.class_of_business = self.get_class_of_business()
+            except ClassOfBusinessNotDetected as e:
+                # No class of business fits because of missing or n/a fields: that is a required_fields error, so
+                # follow that check's on_error instead of always raising (#174)
+                on_error = self._check_action(validation_config, 'required_fields')
+                if on_error == 'raise':
+                    raise
+                if on_error != 'ignore':
+                    logger.warning(f"Could not detect the class of business, using {ClassOfBusiness.prop}:\n{e}")
+                # use property, the default when undetermined, and keep it so that later calls
+                # (class_of_business_info, get_subject_at_risk_source) don't fail on the same detection
+                self.class_of_business = ClassOfBusiness.prop
+
         return Validator(self)(validation_config)
 
     @staticmethod
