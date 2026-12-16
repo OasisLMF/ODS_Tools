@@ -1723,7 +1723,8 @@ class OdsSettingsTests(TestCase):
 
         # Build expected list from analysis settings schema.
         excluded_keys_list = ['id', 'ord_output', 'oed_fields', 'lec_output',
-                              'return_period_file', 'parquet_format', 'eltcalc', 'pltcalc', 'leccalc', 'aalcalc']
+                              'return_period_file', 'parquet_format', 'eltcalc', 'pltcalc', 'leccalc', 'aalcalc',
+                              'melt_exclude_zero_loss']
         extra_keys_list = ['aal', 'elt', 'plt', 'lec', 'aep', 'oep', 'ept', 'psept']
 
         settings_output_options = {
