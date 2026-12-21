@@ -572,10 +572,11 @@ class OedExposure:
         compatible with an older OED version by applying versioning fallback rules from the
         loaded schema.
 
-        Only affects columns present in the location file. Only OccupancyCode and ConstructionCode
-        are currently handled. The target version is stripped to major.minor before comparison,
-        so "3.4.1" and "3.4.0" behave identically. Versioning rules for versions strictly newer
-        than the target are applied in descending order.
+        Only affects columns present in the location file, so an exposure without one (e.g. an
+        account-only Cyber or Liability portfolio) is left unchanged. Only OccupancyCode and
+        ConstructionCode are currently handled. The target version is stripped to major.minor
+        before comparison, so "3.4.1" and "3.4.0" behave identically. Versioning rules for
+        versions strictly newer than the target are applied in descending order.
 
         Args:
             to_version (str): target OED version string (e.g. "3.4", "3.4.1"). Codes introduced
@@ -612,8 +613,9 @@ class OedExposure:
             logger.debug(f"to_version({to_version!r}): no versioning rules apply, no changes made")
 
         # Check for the existence of OccupancyCode and ConstructionCode columns
-        has_occupancy_code = "OccupancyCode" in self.location.dataframe.columns
-        has_construction_code = "ConstructionCode" in self.location.dataframe.columns
+        location_columns = self.location.dataframe.columns if self.location is not None else ()
+        has_occupancy_code = "OccupancyCode" in location_columns
+        has_construction_code = "ConstructionCode" in location_columns
 
         for ver in conversions:
             # Create a dictionary for each category
