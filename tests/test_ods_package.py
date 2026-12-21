@@ -1106,6 +1106,26 @@ class OdsPackageTests(TestCase):
                 supported_oed_versions=["not-a-version"],
             )
 
+    def test_supported_oed_versions_account_only(self):
+        oed_exposure = OedExposure(
+            account=self.tmp_dir_path / "SourceAccOEDPiWind.csv",
+            use_field=True,
+            supported_oed_versions=["2.0.0"],
+        )
+        assert oed_exposure.location is None
+        assert len(oed_exposure.account.dataframe) > 0
+
+    def test_to_version_account_only(self):
+        oed_exposure = OedExposure(
+            account=self.tmp_dir_path / "SourceAccOEDPiWind.csv",
+            use_field=True,
+        )
+        account_before = oed_exposure.account.dataframe.copy()
+
+        assert oed_exposure.to_version("2.0") is oed_exposure
+        assert oed_exposure.location is None
+        pd.testing.assert_frame_equal(oed_exposure.account.dataframe, account_before)
+
     def test_probe_oedversion_from_oedsource(self):
         exposure = OedExposure(
             location=self.tmp_dir_path / "SourceLocOEDPiWind.csv",
