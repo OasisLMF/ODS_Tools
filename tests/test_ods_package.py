@@ -409,6 +409,40 @@ class OdsPackageTests(TestCase):
             with self.assertRaises(OdsException):
                 OedExposure(**{'account': parquet_as_csv})
 
+    def test_load_oed_csv_from_stream_same_as_from_filepath(self):
+        """A csv stream is read with the OED schema dtypes, exactly like the same file read from its path.
+
+        The stream read used pandas defaults, giving LocNumber '7' for '007', a blank CountryCode for 'NA'
+        (Namibia) and PostalCode '1234' for '01234'.
+        """
+        csv_data = ('PortNumber,AccNumber,LocNumber,CountryCode,PostalCode,StreetAddress,LocPerilsCovered,BuildingTIV,LocCurrency\n'
+                    '1,1,007,NA,01234,,WTC,1000,NAD\n'
+                    '1,2,008,FR,02345,1 rue de Paris,WTC,2000,EUR\n')
+
+        def uploaded_file():
+            stream = io.BytesIO(csv_data.encode())
+            stream.name = 'location.csv'
+            stream.content_type = 'text/csv'
+            return stream
+
+        stream_types = {
+            'StringIO': lambda: io.StringIO(csv_data),
+            'BytesIO': lambda: io.BytesIO(csv_data.encode()),
+            'uploaded file': uploaded_file,
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            loc_path = pathlib.Path(tmp_dir, 'location.csv')
+            loc_path.write_text(csv_data)
+            for backend_dtype in ['pd_dtype', 'pa_dtype']:
+                from_filepath = OedExposure(location=loc_path, use_field=True, backend_dtype=backend_dtype).location.dataframe
+                self.assertEqual(from_filepath.loc[0, ['LocNumber', 'CountryCode', 'PostalCode', 'StreetAddress']].tolist(),
+                                 ['007', 'NA', '01234', ''])
+                for stream_type, make_stream in stream_types.items():
+                    with self.subTest(backend_dtype=backend_dtype, stream_type=stream_type):
+                        from_stream = OedExposure(location=make_stream(), use_field=True,
+                                                  backend_dtype=backend_dtype).location.dataframe
+                        pd.testing.assert_frame_equal(from_filepath, from_stream)
+
     def test_reporting_currency(self):
         config = {
             'location': self.tmp_dir_path / 'SourceLocOEDPiWind10Currency.csv',

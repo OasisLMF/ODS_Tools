@@ -98,6 +98,17 @@ def is_readable(obj):
     return hasattr(obj, 'read') and callable(getattr(obj, 'read'))
 
 
+def csv_read_params(backend_dtype):
+    """Default read_csv parameters for an OED csv file or stream: "NA" (Namibia) is kept as a value"""
+    read_params = {'keep_default_na': False,
+                   'na_values': PANDAS_DEFAULT_NULL_VALUES.difference({'NA'}),
+                   }
+    if backend_dtype == "pa_dtype":
+        read_params['dtype_backend'] = "pyarrow"
+        read_params['engine'] = "pyarrow"
+    return read_params
+
+
 class OedSource:
     """
     Class to represent and manage oed source (location, account, ...)
@@ -249,9 +260,15 @@ class OedSource:
         if not format:
             format = detect_stream_type(stream_obj)
 
+        ods_fields = exposure.get_input_fields(oed_type)
+        additional_fields = exposure.get_additional_fields(oed_type)
         try:
             if format == 'csv':
-                oed_df = pd.read_csv(stream_obj, **read_param)
+                oed_df = cls.read_csv(stream_obj, ods_fields, exposure.df_engine,
+                                      filter=oed_source.filters,
+                                      backend_dtype=exposure.backend_dtype,
+                                      additional_fields=additional_fields,
+                                      **{**csv_read_params(exposure.backend_dtype), **read_param})
             elif format == 'parquet':
                 oed_df = pd.read_parquet(stream_obj, **read_param)
             else:
@@ -259,15 +276,14 @@ class OedSource:
         except Exception as e:
             raise OdsException('Failed to read stream data') from e
 
-        ods_fields = exposure.get_input_fields(oed_type)
-        additional_fields = exposure.get_additional_fields(oed_type)
-        column_to_field = OedSchema.column_to_field(oed_df.columns, ods_fields)
-        oed_df = cls.as_oed_type(oed_df, column_to_field, exposure.backend_dtype, additional_fields=additional_fields)
-        oed_df = cls.prepare_df(oed_df, column_to_field, ods_fields, exposure.backend_dtype)
+        if format == 'parquet':
+            column_to_field = OedSchema.column_to_field(oed_df.columns, ods_fields)
+            oed_df = cls.as_oed_type(oed_df, column_to_field, exposure.backend_dtype, additional_fields=additional_fields)
+            oed_df = cls.prepare_df(oed_df, column_to_field, ods_fields, exposure.backend_dtype)
 
-        # apply the filters to the dataframe
-        for fn in oed_source.filters:
-            oed_df = fn(oed_df)
+            # apply the filters to the dataframe
+            for fn in oed_source.filters:
+                oed_df = fn(oed_df)
 
         if exposure.use_field:
             oed_df = OedSchema.use_field(oed_df, ods_fields)
@@ -440,12 +456,7 @@ class OedSource:
                 oed_df = self.prepare_df(oed_df, column_to_field, ods_fields, self.exposure.backend_dtype)
 
             else:  # default we assume it is csv like
-                read_params = {'keep_default_na': False,
-                               'na_values': PANDAS_DEFAULT_NULL_VALUES.difference({'NA'}),
-                               }
-                if self.exposure.backend_dtype == "pa_dtype":
-                    read_params['dtype_backend'] = "pyarrow"
-                    read_params['engine'] = "pyarrow"
+                read_params = csv_read_params(self.exposure.backend_dtype)
                 read_params.update(source.get('read_param', {}))
                 oed_df = self.read_csv(filepath, self.exposure.get_input_fields(self.oed_type), engine,
                                        filter=self.filters,
@@ -554,6 +565,12 @@ class OedSource:
             stream_start = None
 
         def read_df(df_engine, filepath_or_buffer, read_filter, **read_kwargs):
+            if stream_start is not None:
+                # oasis_data_manager readers cannot take a stream: they deepcopy it and need its file name
+                df = pd.read_csv(filepath_or_buffer, **read_kwargs)
+                for fn in read_filter or []:
+                    df = fn(df)
+                return df
             reader = get_df_reader(format_filepath_engine_as_config(filepath_or_buffer, df_engine), **read_kwargs)
             if read_filter is not None:
                 reader = reader.filter(read_filter)
