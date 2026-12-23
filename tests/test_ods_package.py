@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import gzip
 import io
 import json
 import logging
@@ -37,6 +38,26 @@ base_url = f'https://raw.githubusercontent.com/OasisLMF/OasisPiWind/{piwind_bran
 def _is_non_empty_file(fp):
     # print(f'{fp} not empty: {os.path.getsize(fp) > 0}')
     return os.path.getsize(fp) > 0
+
+
+TEXT_CODES_LOCATION_CSV = (
+    'PortNumber,AccNumber,LocNumber,CountryCode,PostalCode,StreetAddress,LocPerilsCovered,BuildingTIV,LocCurrency\n'
+    '1,1,007,NA,01234,,WTC,1000,NAD\n'
+    '1,2,008,FR,02345,1 rue de Paris,WTC,2000,EUR\n'
+)
+
+
+class NonSeekableStream(io.RawIOBase):
+    """A readable byte stream that cannot tell() or seek(), like an HTTP response"""
+
+    def __init__(self, data):
+        self._data = io.BytesIO(data)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        return self._data.readinto(buffer)
 
 
 class OdsPackageTests(TestCase):
@@ -415,9 +436,7 @@ class OdsPackageTests(TestCase):
         The stream read used pandas defaults, giving LocNumber '7' for '007', a blank CountryCode for 'NA'
         (Namibia) and PostalCode '1234' for '01234'.
         """
-        csv_data = ('PortNumber,AccNumber,LocNumber,CountryCode,PostalCode,StreetAddress,LocPerilsCovered,BuildingTIV,LocCurrency\n'
-                    '1,1,007,NA,01234,,WTC,1000,NAD\n'
-                    '1,2,008,FR,02345,1 rue de Paris,WTC,2000,EUR\n')
+        csv_data = TEXT_CODES_LOCATION_CSV
 
         def uploaded_file():
             stream = io.BytesIO(csv_data.encode())
@@ -430,18 +449,112 @@ class OdsPackageTests(TestCase):
             'BytesIO': lambda: io.BytesIO(csv_data.encode()),
             'uploaded file': uploaded_file,
         }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            loc_path = pathlib.Path(tmp_dir, 'location.csv')
-            loc_path.write_text(csv_data)
-            for backend_dtype in ['pd_dtype', 'pa_dtype']:
-                from_filepath = OedExposure(location=loc_path, use_field=True, backend_dtype=backend_dtype).location.dataframe
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            from_filepath = self._location_from_filepath(csv_data, backend_dtype)
+            with self.subTest(backend_dtype=backend_dtype, stream_type='filepath'):
                 self.assertEqual(from_filepath.loc[0, ['LocNumber', 'CountryCode', 'PostalCode', 'StreetAddress']].tolist(),
                                  ['007', 'NA', '01234', ''])
-                for stream_type, make_stream in stream_types.items():
-                    with self.subTest(backend_dtype=backend_dtype, stream_type=stream_type):
-                        from_stream = OedExposure(location=make_stream(), use_field=True,
-                                                  backend_dtype=backend_dtype).location.dataframe
+            for stream_type, make_stream in stream_types.items():
+                with self.subTest(backend_dtype=backend_dtype, stream_type=stream_type):
+                    from_stream = OedExposure(location=make_stream(), use_field=True,
+                                              backend_dtype=backend_dtype).location.dataframe
+                    pd.testing.assert_frame_equal(from_filepath, from_stream)
+
+    @staticmethod
+    def _location_from_filepath(csv_data, backend_dtype):
+        """The location dataframe read from csv_data written to a file, to compare a stream read with"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            loc_path = pathlib.Path(tmp_dir, 'location.csv')
+            loc_path.write_text(csv_data, encoding='utf-8')
+            return OedExposure(location=loc_path, use_field=True, backend_dtype=backend_dtype).location.dataframe
+
+    def test_load_oed_from_stream_with_filter(self):
+        """location_numbers filters a csv or parquet stream on the OED text value, e.g. LocNumber '007'"""
+        parquet_data = io.BytesIO()
+        pd.read_csv(io.StringIO(TEXT_CODES_LOCATION_CSV), dtype=str, keep_default_na=False).to_parquet(parquet_data)
+
+        def parquet_stream():
+            stream = io.BytesIO(parquet_data.getvalue())
+            stream.name = 'location.parquet'
+            return stream
+
+        stream_types = {
+            'csv': lambda: io.BytesIO(TEXT_CODES_LOCATION_CSV.encode()),
+            'parquet': parquet_stream,
+        }
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            for stream_type, make_stream in stream_types.items():
+                with self.subTest(backend_dtype=backend_dtype, stream_type=stream_type):
+                    location = OedExposure(location=make_stream(), location_numbers=['007'], use_field=True,
+                                           backend_dtype=backend_dtype).location.dataframe
+                    self.assertEqual(location[['LocNumber', 'CountryCode', 'PostalCode', 'BuildingTIV']].to_dict('records'),
+                                     [{'LocNumber': '007', 'CountryCode': 'NA', 'PostalCode': '01234', 'BuildingTIV': 1000}])
+
+    def test_load_oed_csv_from_gzip_stream(self):
+        """A gzip compressed csv stream is read when read_param gives compression='gzip'"""
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            with self.subTest(backend_dtype=backend_dtype):
+                gzip_stream = io.BytesIO(gzip.compress(TEXT_CODES_LOCATION_CSV.encode()))
+                from_stream = OedExposure(location={'oed_info': gzip_stream, 'read_param': {'compression': 'gzip'}},
+                                          use_field=True, backend_dtype=backend_dtype).location.dataframe
+                pd.testing.assert_frame_equal(self._location_from_filepath(TEXT_CODES_LOCATION_CSV, backend_dtype), from_stream)
+
+    def test_load_oed_csv_from_latin1_stream(self):
+        """A latin-1 csv stream is read with the encoding given in read_param, or with the detected one under pd_dtype.
+
+        pa_dtype only detects the encoding before pandas 3: from pandas 3 it reads with the pyarrow engine, which raises
+        a ParserError instead of the UnicodeDecodeError that starts the detection.
+        """
+        streets = ['Hôtel de Ville', 'Château de Versailles', "Rue de l'Église", 'Place du Marché',
+                   'Boulevard Saint-Michel', 'Rue des Pyrénées', 'Allée des Tilleuls', 'Quai de la Mégisserie']
+        csv_data = ('PortNumber,AccNumber,LocNumber,CountryCode,StreetAddress,LocPerilsCovered,BuildingTIV,LocCurrency\n'
+                    + ''.join(f'1,{i},{i},FR,{street},WTC,1000,EUR\n' for i, street in enumerate(streets)))
+        latin1_data = csv_data.encode('latin-1')
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            with self.subTest(backend_dtype=backend_dtype, encoding='read_param'):
+                location = OedExposure(location={'oed_info': io.BytesIO(latin1_data), 'read_param': {'encoding': 'latin-1'}},
+                                       use_field=True, backend_dtype=backend_dtype).location.dataframe
+                self.assertEqual(location['StreetAddress'].tolist(), streets)
+        with self.subTest(backend_dtype='pd_dtype', encoding='detected'):
+            location = OedExposure(location=io.BytesIO(latin1_data), use_field=True, backend_dtype='pd_dtype').location.dataframe
+            self.assertEqual(location['StreetAddress'].tolist(), streets)
+
+    def test_load_oed_csv_from_stream_bad_numeric_value(self):
+        """Text in a numeric column of a csv stream raises an OdsException that names the bad value"""
+        csv_data = TEXT_CODES_LOCATION_CSV.replace(',1000,', ',abc,')
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            with self.subTest(backend_dtype=backend_dtype):
+                with self.assertRaisesRegex(OdsException, 'Failed to read stream data: .*abc'):
+                    OedExposure(location=io.StringIO(csv_data), use_field=True, backend_dtype=backend_dtype)
+
+    def test_load_oed_csv_from_stream_at_current_position(self):
+        """A csv stream is read from its current position, e.g. after a caller read a first line, and is left there"""
+        stream_types = {
+            'StringIO': io.StringIO,
+            'BytesIO': lambda data: io.BytesIO(data.encode()),
+        }
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            from_filepath = self._location_from_filepath(TEXT_CODES_LOCATION_CSV, backend_dtype)
+            for stream_type, make_stream in stream_types.items():
+                for preamble in ['', 'line read by the caller\n']:
+                    with self.subTest(backend_dtype=backend_dtype, stream_type=stream_type, preamble=preamble):
+                        stream = make_stream(preamble + TEXT_CODES_LOCATION_CSV)
+                        stream.read(len(preamble))
+                        start = stream.tell()
+                        from_stream = OedExposure(location=stream, use_field=True, backend_dtype=backend_dtype).location.dataframe
                         pd.testing.assert_frame_equal(from_filepath, from_stream)
+                        self.assertEqual(stream.tell(), start)
+
+    def test_load_oed_csv_from_non_seekable_stream(self):
+        """A stream that cannot seek is read like a file, with or without the OEDVersion probe reading it first"""
+        for backend_dtype in ['pd_dtype', 'pa_dtype']:
+            from_filepath = self._location_from_filepath(TEXT_CODES_LOCATION_CSV, backend_dtype)
+            for oed_schema_info in [None, OED_VERSION]:
+                with self.subTest(backend_dtype=backend_dtype, oed_schema_info=oed_schema_info):
+                    stream = io.BufferedReader(NonSeekableStream(TEXT_CODES_LOCATION_CSV.encode()))
+                    from_stream = OedExposure(location=stream, oed_schema_info=oed_schema_info, use_field=True,
+                                              backend_dtype=backend_dtype).location.dataframe
+                    pd.testing.assert_frame_equal(from_filepath, from_stream)
 
     def test_reporting_currency(self):
         config = {
