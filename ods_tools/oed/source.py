@@ -1,4 +1,5 @@
 from pathlib import Path
+import io
 import mimetypes
 
 import logging
@@ -96,6 +97,56 @@ def detect_stream_type(stream_obj):
 
 def is_readable(obj):
     return hasattr(obj, 'read') and callable(getattr(obj, 'read'))
+
+
+def is_seekable(stream_obj):
+    """Whether stream_obj can tell() its position and seek() back to it"""
+    seekable = getattr(stream_obj, 'seekable', None)
+    if callable(seekable):
+        return seekable()
+    return callable(getattr(stream_obj, 'tell', None)) and callable(getattr(stream_obj, 'seek', None))
+
+
+def as_seekable_stream(stream_obj):
+    """Return stream_obj if it is seekable, otherwise an in-memory copy of what is left to read in it.
+
+    A csv stream is read twice (header, then data) with a seek back to its start in between, and the
+    OEDVersion probe reads its first rows before that, so a non-seekable stream (e.g. an HTTP response)
+    is copied into a BytesIO or StringIO first. The copy keeps the `name` and `content_type` used to
+    detect the stream format.
+
+    Args:
+        stream_obj: object with a read() method
+
+    Returns:
+        stream_obj itself if it is seekable, else a BytesIO or StringIO holding the rest of its content
+    """
+    if is_seekable(stream_obj):
+        return stream_obj
+    content = stream_obj.read()
+    stream_copy = io.StringIO(content) if isinstance(content, str) else io.BytesIO(content)
+    for attr in ('name', 'content_type'):
+        if hasattr(stream_obj, attr):
+            setattr(stream_copy, attr, getattr(stream_obj, attr))
+    return stream_copy
+
+
+def csv_read_params(backend_dtype):
+    """Default read_csv parameters for an OED csv file or stream: "NA" (Namibia) is kept as a value.
+
+    With pa_dtype, pandas' pyarrow engine is only used from pandas 3. Before that, it infers each
+    column's type and applies `dtype` afterwards, so text columns are rewritten (LocNumber '007'
+    becomes '7', PostalCode '01234' becomes '1234', '1E5' becomes '100000.0'). The default C engine
+    with dtype_backend='pyarrow' reads them as text.
+    """
+    read_params = {'keep_default_na': False,
+                   'na_values': PANDAS_DEFAULT_NULL_VALUES.difference({'NA'}),
+                   }
+    if backend_dtype == "pa_dtype":
+        read_params['dtype_backend'] = "pyarrow"
+        if pd.__version__ >= "3":
+            read_params['engine'] = "pyarrow"
+    return read_params
 
 
 class OedSource:
@@ -245,29 +296,35 @@ class OedSource:
         if read_param is None:
             read_param = {}
         oed_source = cls(exposure, oed_type, 'orig', {'orig': {'source_type': 'stream', 'format': format}}, filters=filters)
+        stream_obj = as_seekable_stream(stream_obj)
 
         if not format:
             format = detect_stream_type(stream_obj)
 
+        ods_fields = exposure.get_input_fields(oed_type)
+        additional_fields = exposure.get_additional_fields(oed_type)
         try:
             if format == 'csv':
-                oed_df = pd.read_csv(stream_obj, **read_param)
+                oed_df = cls.read_csv(stream_obj, ods_fields, exposure.df_engine,
+                                      filter=oed_source.filters,
+                                      backend_dtype=exposure.backend_dtype,
+                                      additional_fields=additional_fields,
+                                      **{**csv_read_params(exposure.backend_dtype), **read_param})
             elif format == 'parquet':
                 oed_df = pd.read_parquet(stream_obj, **read_param)
             else:
                 raise OdsException(f'Unsupported stream format {format}')
         except Exception as e:
-            raise OdsException('Failed to read stream data') from e
+            raise OdsException(f'Failed to read stream data: {e}') from e
 
-        ods_fields = exposure.get_input_fields(oed_type)
-        additional_fields = exposure.get_additional_fields(oed_type)
-        column_to_field = OedSchema.column_to_field(oed_df.columns, ods_fields)
-        oed_df = cls.as_oed_type(oed_df, column_to_field, exposure.backend_dtype, additional_fields=additional_fields)
-        oed_df = cls.prepare_df(oed_df, column_to_field, ods_fields, exposure.backend_dtype)
+        if format == 'parquet':
+            column_to_field = OedSchema.column_to_field(oed_df.columns, ods_fields)
+            oed_df = cls.as_oed_type(oed_df, column_to_field, exposure.backend_dtype, additional_fields=additional_fields)
+            oed_df = cls.prepare_df(oed_df, column_to_field, ods_fields, exposure.backend_dtype)
 
-        # apply the filters to the dataframe
-        for fn in oed_source.filters:
-            oed_df = fn(oed_df)
+            # apply the filters to the dataframe
+            for fn in oed_source.filters:
+                oed_df = fn(oed_df)
 
         if exposure.use_field:
             oed_df = OedSchema.use_field(oed_df, ods_fields)
@@ -440,12 +497,7 @@ class OedSource:
                 oed_df = self.prepare_df(oed_df, column_to_field, ods_fields, self.exposure.backend_dtype)
 
             else:  # default we assume it is csv like
-                read_params = {'keep_default_na': False,
-                               'na_values': PANDAS_DEFAULT_NULL_VALUES.difference({'NA'}),
-                               }
-                if self.exposure.backend_dtype == "pa_dtype":
-                    read_params['dtype_backend'] = "pyarrow"
-                    read_params['engine'] = "pyarrow"
+                read_params = csv_read_params(self.exposure.backend_dtype)
                 read_params.update(source.get('read_param', {}))
                 oed_df = self.read_csv(filepath, self.exposure.get_input_fields(self.oed_type), engine,
                                        filter=self.filters,
@@ -554,6 +606,12 @@ class OedSource:
             stream_start = None
 
         def read_df(df_engine, filepath_or_buffer, read_filter, **read_kwargs):
+            if stream_start is not None:
+                # oasis_data_manager readers cannot take a stream: they deepcopy it and need its file name
+                df = pd.read_csv(filepath_or_buffer, **read_kwargs)
+                for fn in read_filter or []:
+                    df = fn(df)
+                return df
             reader = get_df_reader(format_filepath_engine_as_config(filepath_or_buffer, df_engine), **read_kwargs)
             if read_filter is not None:
                 reader = reader.filter(read_filter)
@@ -568,6 +626,7 @@ class OedSource:
                     with open(filepath_or_buffer, 'rb') as buffer:
                         detected_encoding = detect_encoding(buffer)['encoding']
                 else:
+                    filepath_or_buffer.seek(stream_start)
                     detected_encoding = detect_encoding(filepath_or_buffer)['encoding']
                     filepath_or_buffer.seek(stream_start)
                 if not read_kwargs.get('encoding') and detected_encoding:
@@ -587,8 +646,7 @@ class OedSource:
         header_read_arg = {**kwargs, 'nrows': 0, 'index_col': False}
         if header_read_arg.get('engine') == 'pyarrow':
             header_read_arg.pop('engine')  # The 'nrows' option is not supported with the 'pyarrow' engine
-        if (stream_start is None
-                and Path(filepath_or_buffer).suffix == '.gzip' or header_read_arg.get('compression') == 'gzip'):
+        if stream_start is None and (Path(filepath_or_buffer).suffix == '.gzip' or header_read_arg.get('compression') == 'gzip'):
             # support for gzip https://stackoverflow.com/questions/60460814/pandas-read-csv-failing-on-gzipped-file-with-unicodedecodeerror-utf-8-codec-c
             with open(filepath_or_buffer, 'rb') as f:
                 header_read_arg['compression'] = kwargs['compression'] = 'gzip'
@@ -616,7 +674,7 @@ class OedSource:
             _dtype[col] = pd_default_string
 
         # read the oed file
-        if kwargs.get('compression') == 'gzip':
+        if stream_start is None and kwargs.get('compression') == 'gzip':
             with open(filepath_or_buffer, 'rb') as f:
                 df = get_df_reader(
                     format_filepath_engine_as_config(filepath_or_buffer, df_engine),
