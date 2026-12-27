@@ -4,6 +4,7 @@ This package is in charge of converting relevant ods values such as TIV or polic
 import datetime
 import json
 import os
+import re
 import pandas as pd
 from pathlib import Path
 
@@ -53,6 +54,24 @@ logger = logging.getLogger(__name__)
 CURRENCY_COLUMN = {'Loc': 'LocCurrency',
                    'Acc': 'AccCurrency',
                    'ReinsInfo': 'ReinsCurrency'}
+
+# Amounts of money, by field name: no column of the OED field table says which fields are in currency units (up to OED 3,
+# 'Back End DB Field Name' did for location and account terms, but not for reinsurance terms).
+CURRENCY_FIELDS = re.compile(
+    r'\w*TIV'
+    r'|(Loc|Pol)(GrossPremium|NetPremium|Tax|Brokerage)|ReinsPremium'
+    r'|(Loc|Acc|Pol|Cond)(Min|Max)Ded\w+'
+    r'|Layer(Agg)?(Limit|Attachment)|PolSIR'
+    r'|Deductible(Building|Contents|BuildingContents)|PayOutLimit(Building|Contents|BuildingContents)|ExtraExpenseLimit'
+    r'|(Risk|Occ|Agg)(Limit|Attachment)|OccFranchiseDed|OccReverseFranchise',
+    re.IGNORECASE)
+
+# Fields that are an amount of money only when their type field is 0, the others being shares of the loss, TIV or limit
+CURRENCY_FIELDS_BY_TYPE = [
+    (re.compile(r'(Loc|Acc|Pol|Cond)(Ded|Limit)(?!Code|Type)(\w*)', re.IGNORECASE), r'\1\2Type\3'),
+    (re.compile(r'Trigger(Building|Contents|BuildingContents)(Start|End)', re.IGNORECASE), 'TriggerType'),
+    (re.compile(r'PayOut(Building|Contents|BuildingContents)(Start|End)', re.IGNORECASE), 'PayOutType'),
+]
 
 
 class DictBasedCurrencyRates:
@@ -214,6 +233,26 @@ def create_currency_rates(currency_conversion):
             f"unsupported currency_conversion_type {currency_conversion.get('currency_conversion_type')}")
 
 
+def get_currency_field_info(field):
+    """
+    Tell if an OED field holds an amount of money, from its name
+
+    Args:
+        field (str): OED input field name (ex: LocDed1Building)
+
+    Returns:
+        (bool, str or None): whether the field can be in currency unit, and the name of the type field that must be 0
+        for it to be (None if the field is always in currency unit)
+    """
+    if CURRENCY_FIELDS.fullmatch(field):
+        return True, None
+    for pattern, type_field in CURRENCY_FIELDS_BY_TYPE:
+        match = pattern.fullmatch(field)
+        if match:
+            return True, match.expand(type_field)
+    return False, None
+
+
 def convert_currency(oed_df, oed_type, reporting_currency, currency_rate, oed_schema):
     """
     Convert inplace the columns in currency unit (BuildingTIV, LocNetPremium, LocDed1Building (depending on type),
@@ -254,27 +293,12 @@ def convert_currency(oed_df, oed_type, reporting_currency, currency_rate, oed_sc
         orig_cur_rows = (oed_df[currency_col] == orig_cur)
         oed_df.loc[orig_cur_rows, 'RateOfExchange'] *= rate
         for field, column in field_to_column.items():
-            field_type = ods_fields[field.lower()].get('Back End DB Field Name', '').lower()
-
-            if (
-                    field_type in ['tax', 'grosspremium', 'netpremium', 'brokerage', 'extraexpenselimit', 'minded', 'maxded']
-                    or field.lower().endswith('tiv')
-                    or field in ['LayerLimit', 'LayerAttachment']):
-                row_filter = orig_cur_rows
-            elif field_type == 'ded':
-                column_type_name = field.replace('Ded', 'DedType')
-                row_filter = orig_cur_rows & (oed_df[field_to_column[column_type_name]] == 0)
-            elif field_type == 'limit':
-                column_type_name = field.replace('Limit', 'LimitType')
-                row_filter = orig_cur_rows & (oed_df[field_to_column[column_type_name]] == 0)
-            elif field_type in ['payoutstart', 'payoutend', 'payoutlimit']:
-                column_type_name = 'PayoutType'
-                row_filter = orig_cur_rows & (oed_df[field_to_column[column_type_name]] == 0)
-            elif field_type in ['triggerstart', 'triggerend']:
-                column_type_name = 'TriggerType'
-                row_filter = orig_cur_rows & (oed_df[field_to_column[column_type_name]] == 0)
-            else:  # not a currency unit column we go to the next one
+            is_currency, type_field = get_currency_field_info(field)
+            if not is_currency:
                 continue
+            row_filter = orig_cur_rows
+            if type_field in field_to_column:  # no type column means type 0, the OED default
+                row_filter = orig_cur_rows & (oed_df[field_to_column[type_field]] == 0)
             oed_df.loc[row_filter, column] *= rate
 
     oed_df[currency_col] = reporting_currency

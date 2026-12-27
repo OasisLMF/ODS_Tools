@@ -24,6 +24,7 @@ sys.path.append(sys.path.pop(0))
 from ods_tools.main import convert
 from ods_tools.oed import (OedExposure, OedSchema, OdsException, AnalysisSettingHandler, ModelSettingHandler, OED_TYPE_TO_NAME, UnknownColumnSaveOption,
                            ClassOfBusiness)
+from ods_tools.oed.forex import CURRENCY_COLUMN, get_currency_field_info
 from ods_tools.oed.oed_schema import OED_VERSION
 
 logger = logging.getLogger(__file__)
@@ -451,6 +452,63 @@ class OdsPackageTests(TestCase):
                                           exposure2.ri_scope.dataframe)
             self.assertTrue((exposure.location.dataframe['LocCurrency'] == 'USD').all())
             # # load portfolio from folder => load the info at specific address, oed_info.json
+
+    def test_reporting_currency_converts_terms(self):
+        """amounts of money are converted in every OED version, shares and codes are not"""
+        rate = 1.25
+        amounts = {
+            'location': {'BuildingTIV': 1000000., 'LocDed6All': 100000., 'LocLimit6All': 300000., 'LocMinDed3Contents': 500.,
+                         'LocMaxDed3Contents': 5000., 'LocNetPremium': 10000.},
+            'account': {'PolDed6All': 100000., 'PolLimit1Building': 300000., 'CondDed6All': 1000., 'LayerLimit': 300000.,
+                        'LayerAttachment': 50000., 'TriggerBuildingStart': 1000., 'TriggerBuildingEnd': 2000.,
+                        'DeductibleBuilding': 100., 'PayOutLimitBuilding': 5000., 'ExtraExpenseLimit': 400.},
+            'ri_info': {'RiskLimit': 200000., 'RiskAttachment': 100000., 'OccLimit': 200000., 'OccAttachment': 100000.,
+                        'OccFranchiseDed': 100., 'OccReverseFranchise': 900000., 'AggLimit': 400000., 'AggAttachment': 1000.,
+                        'ReinsPremium': 10000.},
+        }
+        others = {
+            'location': {'LocDedType6All': 0, 'LocDedType3Contents': 2, 'LocDed3Contents': 0.01, 'LocLimitType4BI': 1, 'LocLimit4BI': 0.5,
+                         'LocDedCode6All': 1, 'NumberOfStoreys': 3},  # no LocLimitType6All: 0 is the default
+            'account': {'PolDedType6All': 0, 'PolLimitType1Building': 0, 'CondDedType6All': 0, 'CondDedType1Building': 2,
+                        'CondDed1Building': 0.02, 'LayerParticipation': 0.3, 'TriggerType': 0, 'PayOutType': 1, 'PayOutBuildingStart': 0.05},
+            'ri_info': {'CededPercent': 0.4, 'PlacedPercent': 1., 'AggPeriod': 365.},
+        }
+        ids = {
+            'location': {'PortNumber': 1, 'AccNumber': 1, 'LocNumber': [1, 2], 'CountryCode': 'GB', 'LocPerilsCovered': 'WW1', 'LocPeril': 'WW1',
+                         'LocCurrency': ['GBP', 'USD']},
+            'account': {'PortNumber': 1, 'AccNumber': 1, 'PolNumber': ['1', '2'], 'PolPerilsCovered': 'WW1', 'AccCurrency': ['GBP', 'USD']},
+            'ri_info': {'ReinsNumber': [1, 2], 'ReinsLayerNumber': 1, 'ReinsPeril': 'WW1', 'ReinsType': 'CXL', 'InuringPriority': 1,
+                        'ReinsCurrency': ['GBP', 'USD']},
+        }
+        for oed_version in [OED_VERSION, '4.0.0', '3.4.1']:
+            exposure = OedExposure(
+                **{name: pd.DataFrame({**ids[name], **amounts[name], **others[name], 'OEDVersion': oed_version}) for name in ids},
+                currency_conversion={"currency_conversion_type": "DictBasedCurrencyRates", "source_type": "dict",
+                                     "currency_rates": {('GBP', 'USD'): rate}},
+                reporting_currency='USD', use_field=True)
+            for name in ids:
+                df = getattr(exposure, name).dataframe
+                for field, value in amounts[name].items():
+                    self.assertEqual([value * rate, value], df[field].tolist(), f'{oed_version} {field}')
+                for field, value in others[name].items():
+                    self.assertEqual([value, value], df[field].tolist(), f'{oed_version} {field}')
+
+    def test_currency_fields_cover_schema(self):
+        """a number added to OED has to be declared here if it is not an amount of money, or be recognized as one"""
+        not_currency = {
+            'PercentComplete', 'Latitude', 'Longitude', 'GeocodeQuality', 'FloorArea', 'BIPOI', 'LocParticipation', 'BIWaitingPeriod',
+            'SurgeLeakage', 'PercentSprinklered', 'FirstFloorHeight', 'GroundElevation', 'FloodDefenseHeight', 'BaseFloodElevation',
+            'BuildingHeight', 'SoilValue', 'RateOfExchange', 'OffshoreWaterDepth', 'SectionLength', 'PowerCapacity', 'PVTiltAngle',
+            'PVGlassThickness', 'PVPanelArea', 'LayerParticipation', 'AccParticipation', 'ExtraExpenseFactor', 'DebrisRemovalFactor',
+            'ScaleFactor', 'GrossProfitMargin', 'CededPercent', 'AggPeriod', 'PlacedPercent', 'DeemedPercentPlaced', 'ReinsFXrate',
+            'TreatyShare',
+            'AnnualRevenue',  # has its own currency field
+            'NonCatGroundUpLoss',  # an amount that has never been converted
+        }
+        input_fields = OedSchema.from_oed_schema_info(None).schema['input_fields']
+        unknown = {field_info['Input Field Name'] for oed_type in CURRENCY_COLUMN for field_info in input_fields[oed_type].values()
+                   if field_info['Data Type'] in ('float', 'decimal') and not get_currency_field_info(field_info['Input Field Name'])[0]}
+        self.assertEqual(not_currency, unknown)
 
     def test_convert_to_parquet(self):
         with tempfile.TemporaryDirectory() as tmp_run_dir:
