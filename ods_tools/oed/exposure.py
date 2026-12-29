@@ -16,7 +16,7 @@ from pathlib import Path
 from .common import (PANDAS_COMPRESSION_MAP,
                      USUAL_FILE_NAME, OED_TYPE_TO_NAME,
                      UnknownColumnSaveOption, CLASS_OF_BUSINESSES, OdsException,
-                     ClassOfBusiness, compression_from_suffix)
+                     ClassOfBusiness, compression_from_suffix, is_empty)
 from .oed_schema import OedSchema
 from .source import OedSource, detect_stream_type, is_readable
 from .validator import Validator
@@ -72,6 +72,7 @@ class OedExposure:
             location_numbers (list[str]): A list of location numbers to filter the input data by
             account_numbers (list[str]): A list of account numbers to filter the input data by
             portfolio_numbers (list[str]): A list of portfolio numbers to filter the input data by
+                In ri_scope, a blank number means the row is not restricted by that field, so its filter keeps the row.
             base_df_engine (Union[str, InputReaderConfig]): The default engine to use when loading dataframes
             exposure_df_engine (Union[str, InputReaderConfig]):
                 The exposure specific engine to use when loading dataframes
@@ -121,12 +122,17 @@ class OedExposure:
             additional_fields = {}
         self.additional_fields = additional_fields
 
-        def filter_col_in(column, values):
+        def filter_col_in(column, values, keep_blank=False):
             def fn(df):
                 if column not in df.columns or not values:
                     return df
 
-                return df[np.isin(df[column], values)]
+                if not keep_blank:
+                    return df[np.isin(df[column], values)]
+
+                keep = is_empty(df, column).to_numpy(dtype=bool, copy=True)
+                keep[~keep] = np.isin(df.loc[~keep, column], values)
+                return df[keep]
             return fn
 
         loc_filters = [
@@ -159,9 +165,9 @@ class OedExposure:
         )
 
         ri_scope_filters = [
-            filter_col_in("LocNumber", location_numbers),
-            filter_col_in("AccNumber", account_numbers),
-            filter_col_in("PortNumber", portfolio_numbers),
+            filter_col_in("LocNumber", location_numbers, keep_blank=True),
+            filter_col_in("AccNumber", account_numbers, keep_blank=True),
+            filter_col_in("PortNumber", portfolio_numbers, keep_blank=True),
         ]
         self.ri_scope = OedSource.from_oed_info(
             exposure=self,
