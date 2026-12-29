@@ -26,6 +26,7 @@ from ods_tools.main import convert
 from ods_tools.oed import (OedExposure, OedSchema, OdsException, AnalysisSettingHandler, ModelSettingHandler, OED_TYPE_TO_NAME, UnknownColumnSaveOption,
                            ClassOfBusiness)
 from ods_tools.oed.oed_schema import OED_VERSION
+from ods_tools.oed.source import csv_read_params
 
 logger = logging.getLogger(__file__)
 
@@ -460,6 +461,27 @@ class OdsPackageTests(TestCase):
                                               backend_dtype=backend_dtype).location.dataframe
                     pd.testing.assert_frame_equal(from_filepath, from_stream)
 
+    def test_csv_read_params_engine_by_pandas_version(self):
+        """pa_dtype reads csv with the pyarrow engine only from pandas 3.1.0, the first release that parses text columns as text.
+
+        Before that, pandas 3.0 included, the engine infers types first and turns LocNumber '007' into '7'.
+        """
+        engine_by_version = {
+            '2.3.3': None,
+            '3.0.0': None,
+            '3.0.6': None,
+            '3.1.0.dev0+100.gabcdef0': None,
+            '3.1.0rc0': None,
+            '3.1.0': 'pyarrow',
+            '3.1.2': 'pyarrow',
+            '3.10.0': 'pyarrow',
+            '10.0.0': 'pyarrow',
+        }
+        for pandas_version, engine in engine_by_version.items():
+            with self.subTest(pandas_version=pandas_version), patch.object(pd, '__version__', pandas_version):
+                self.assertEqual(csv_read_params('pa_dtype').get('engine'), engine)
+                self.assertNotIn('engine', csv_read_params('pd_dtype'))
+
     @staticmethod
     def _location_from_filepath(csv_data, backend_dtype):
         """The location dataframe read from csv_data written to a file, to compare a stream read with"""
@@ -502,7 +524,7 @@ class OdsPackageTests(TestCase):
     def test_load_oed_csv_from_latin1_stream(self):
         """A latin-1 csv stream is read with the encoding given in read_param, or with the detected one under pd_dtype.
 
-        pa_dtype only detects the encoding before pandas 3: from pandas 3 it reads with the pyarrow engine, which raises
+        pa_dtype only detects the encoding before pandas 3.1: from 3.1 it reads with the pyarrow engine, which raises
         a ParserError instead of the UnicodeDecodeError that starts the detection.
         """
         streets = ['Hôtel de Ville', 'Château de Versailles', "Rue de l'Église", 'Place du Marché',

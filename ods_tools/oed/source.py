@@ -7,6 +7,7 @@ import pandas as pd
 from oasis_data_manager.df_reader.config import get_df_reader
 import numpy as np
 from chardet import UniversalDetector
+from packaging import version
 from pandas.api.types import is_numeric_dtype
 
 from .common import (OED_TYPE_TO_NAME, OdsException, PANDAS_COMPRESSION_MAP, PANDAS_DEFAULT_NULL_VALUES, is_relative, fill_empty,
@@ -134,17 +135,18 @@ def as_seekable_stream(stream_obj):
 def csv_read_params(backend_dtype):
     """Default read_csv parameters for an OED csv file or stream: "NA" (Namibia) is kept as a value.
 
-    With pa_dtype, pandas' pyarrow engine is only used from pandas 3. Before that, it infers each
-    column's type and applies `dtype` afterwards, so text columns are rewritten (LocNumber '007'
-    becomes '7', PostalCode '01234' becomes '1234', '1E5' becomes '100000.0'). The default C engine
-    with dtype_backend='pyarrow' reads them as text.
+    With pa_dtype, pandas' pyarrow engine is only used from pandas 3.1. Before that, 3.0 included, it
+    infers each column's type and applies `dtype` afterwards, so text columns are rewritten (LocNumber
+    '007' becomes '7', PostalCode '01234' becomes '1234', '1E5' becomes '100000.0'). The default C
+    engine with dtype_backend='pyarrow' reads them as text. The 3.1.0 pre-releases use it too, since
+    early development builds still infer first.
     """
     read_params = {'keep_default_na': False,
                    'na_values': PANDAS_DEFAULT_NULL_VALUES.difference({'NA'}),
                    }
     if backend_dtype == "pa_dtype":
         read_params['dtype_backend'] = "pyarrow"
-        if pd.__version__ >= "3":
+        if version.parse(pd.__version__) >= version.parse("3.1"):
             read_params['engine'] = "pyarrow"
     return read_params
 
