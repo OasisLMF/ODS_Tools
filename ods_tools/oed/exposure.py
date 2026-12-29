@@ -18,7 +18,7 @@ from .common import (PANDAS_COMPRESSION_MAP,
                      UnknownColumnSaveOption, CLASS_OF_BUSINESSES, OdsException,
                      ClassOfBusiness, compression_from_suffix)
 from .oed_schema import OedSchema
-from .source import OedSource, detect_stream_type, is_readable
+from .source import OedSource, as_seekable_stream, detect_stream_type, is_readable
 from .validator import Validator
 from .forex import create_currency_rates
 
@@ -371,6 +371,8 @@ class OedExposure:
                 for k in oed_info["sources"]:
                     oed_info["sources"][k].setdefault("engine", df_engine)
                 return oed_info
+        elif is_readable(oed_info):
+            return as_seekable_stream(oed_info)
 
         return oed_info
 
